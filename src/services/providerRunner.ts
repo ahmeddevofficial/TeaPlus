@@ -340,12 +340,17 @@ export function manifestCandidates(rawInput: string): string[] {
     const repo = repoRaw.replace(/\.git$/i, '');
 
     if ((kind === 'blob' || kind === 'tree') && branch) {
-      const path = kind === 'blob' ? rest.join('/') : [...rest, 'index.json'].join('/');
+      // `blob` links name a specific file; `tree` links name a folder whose
+      // manifest is its index.json. Previously both cases appended `/index.json`,
+      // so a blob link such as ".../blob/main/sources/foo.js" was turned into the
+      // invalid ".../sources/foo.js/index.json".
+      const rawPath = rest.join('/').replace(/\/$/, '');
+      const path =
+        kind === 'tree' && !rawPath.endsWith('.json')
+          ? `${rawPath ? `${rawPath}/` : ''}index.json`
+          : rawPath;
 
-      // If the path doesn't end in .json, assume it's a folder containing index.json
-      const finalPath = path.endsWith('.json') ? path : `${path.replace(/\/$/, '')}/index.json`;
-
-      return [`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${finalPath}`];
+      return [`https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${path}`];
     }
 
     // For a base repo URL, try common default branches and the root index.json

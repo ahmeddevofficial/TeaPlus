@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { assertSafeRemoteUrl, safeFetch } from '@/services/providerRunner';
 
 export async function GET(request: Request) {
   try {
@@ -60,6 +61,17 @@ export async function GET(request: Request) {
       return new NextResponse(`Invalid target URL: ${targetUrl}`, { status: 400 });
     }
 
+    // SSRF guard: the target URL is fully client-controlled, so reject loopback,
+    // private, link-local (169.254.169.254 metadata) and reserved hosts before
+    // touching the network. Provider scripts are already validated this way; the
+    // proxy previously skipped the check entirely.
+    try {
+      await assertSafeRemoteUrl(targetUrl, true);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Blocked target URL';
+      return new NextResponse(message, { status: 400 });
+    }
+
     let parsedHeaders: Record<string, string> = {
       'User-Agent':
         request.headers.get('user-agent') ||
@@ -114,10 +126,10 @@ export async function GET(request: Request) {
       parsedHeaders['Range'] = rangeHeader;
     }
 
-    const res = await fetch(targetUrl, {
-      headers: parsedHeaders,
-      redirect: 'follow',
-    });
+    // Follow redirects manually (via safeFetch) so every hop is re-validated
+    // against the SSRF rules — `redirect: 'follow'` would let an allowed host
+    // bounce the request to an internal address.
+    const res = await safeFetch(targetUrl, { headers: parsedHeaders }, { allowHttp: true });
 
     if (!res.ok && res.status !== 206) {
       return new NextResponse(`Upstream failed with status ${res.status}`, { status: res.status });
