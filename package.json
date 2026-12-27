@@ -4,7 +4,7 @@
   "description": "Next-generation cinematic streaming and media discovery platform built with Next.js 16, React 19, and TypeScript.",
   "private": true,
   "engines": {
-    "node": ">=20.9.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "dev": "node --use-system-ca ./node_modules/next/dist/bin/next dev",
@@ -16,10 +16,11 @@
     "type-check": "tsc --noEmit"
   },
   "dependencies": {
+    "@fontsource-variable/outfit": "^6.0.0",
     "hls.js": "^1.7.5",
     "next": "^16.5.3",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",

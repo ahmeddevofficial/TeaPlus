@@ -25,6 +25,11 @@ interface WatchlistContextType {
   savePlaybackPosition: (id: string, position: PlaybackPosition) => void;
   clearWatchlist: () => void;
   clearWatchProgress: () => void;
+  restoreLibraryData: (
+    items: MediaItem[],
+    progress: Record<string, number>,
+    positions: Record<string, PlaybackPosition>,
+  ) => void;
 }
 
 const WatchlistContext = createContext<WatchlistContextType | undefined>(undefined);
@@ -127,6 +132,42 @@ export const WatchlistProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     triggerToast('Viewing progress cleared');
   };
 
+  const restoreLibraryData = useCallback(
+    (items: MediaItem[], progress: Record<string, number>, positions: Record<string, PlaybackPosition>) => {
+      const uniqueItems = Array.from(
+        new Map(items.filter((item) => item && typeof item.id === 'string').map((item) => [item.id, item])).values(),
+      );
+      const nextProgress = Object.fromEntries(
+        Object.entries(progress).filter(([, value]) => Number.isFinite(value)).map(([id, value]) => [id, Math.max(0, Math.min(100, value))]),
+      );
+      const nextPositions = Object.fromEntries(
+        Object.entries(positions).filter(([, position]) =>
+          position &&
+          Number.isFinite(position.time) &&
+          Number.isFinite(position.duration) &&
+          position.duration > 0 &&
+          Number.isFinite(position.season) &&
+          Number.isFinite(position.episode),
+        ),
+      ) as Record<string, PlaybackPosition>;
+      const ids = uniqueItems.map((item) => item.id);
+      setSavedItems(uniqueItems);
+      setWatchlist(ids);
+      setWatchProgress(nextProgress);
+      setPlaybackPositions(nextPositions);
+      try {
+        localStorage.setItem('togglebox_watchlist', JSON.stringify(ids));
+        localStorage.setItem('togglebox_saved_items', JSON.stringify(uniqueItems));
+        localStorage.setItem('togglebox_watch_progress', JSON.stringify(nextProgress));
+        localStorage.setItem('togglebox_playback_positions', JSON.stringify(nextPositions));
+      } catch {
+        // State remains available for this tab if storage is unavailable.
+      }
+      triggerToast('Tea+ data restored');
+    },
+    [],
+  );
+
   const toggleWatchlist = (item: MediaItem) => {
     const isPresent = watchlist.includes(item.id);
     let updatedList: string[];
@@ -172,6 +213,7 @@ export const WatchlistProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         savePlaybackPosition,
         clearWatchlist,
         clearWatchProgress,
+        restoreLibraryData,
       }}
     >
       {children}

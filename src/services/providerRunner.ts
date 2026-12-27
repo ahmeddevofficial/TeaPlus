@@ -1,7 +1,10 @@
-import nodeCrypto from 'node:crypto';
+import { fork } from 'node:child_process';
+import http from 'node:http';
+import https from 'node:https';
 import dns from 'node:dns/promises';
 import net from 'node:net';
-import vm from 'node:vm';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import type { ZangetsuManifest, ZangetsuSource } from '@/types/provider';
 
 const DEFAULT_REPO_RAW = 'https://raw.githubusercontent.com/Spyou/zangetsu-providers/main';
@@ -14,11 +17,15 @@ const OFFICIAL_REPO_URL = 'https://github.com/Spyou/zangetsu-providers';
 const SANDBOX_FETCH_TIMEOUT_MS = 12_000;
 /** Total budget per provider method call (search / getEpisodes / getVideoSources) */
 const METHOD_TIMEOUT_MS = 20_000;
-/** VM synchronous initialization timeout */
-const VM_INIT_TIMEOUT_MS = 2_000;
+const MAX_ACTIVE_PROVIDER_WORKERS = 4;
+const MAX_PROVIDER_FETCHES = 50;
+const MAX_PROVIDER_FETCH_BYTES = 4 * 1024 * 1024;
+const MAX_PROVIDER_TOTAL_BYTES = 16 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+const MAX_PROVIDER_SCRIPT_BYTES = 2 * 1024 * 1024;
 /** How long manifest / scripts stay cached */
 const CACHE_TTL = 1000 * 60 * 30; // 30 min
-/** Maximum entries held in scriptCache and providerFnCache */
+/** Maximum entries held in the remote script cache. */
 const MAX_CACHE_SIZE = 50;
 
 export const ALLOWED_PROVIDER_METHODS = new Set([
@@ -40,7 +47,7 @@ const scriptCache = new Map<string, { code: string; timestamp: number }>();
  * Compiled provider function objects — avoids re-eval on every API call.
  * Key: `${customRepoUrl || 'default'}:${providerId}:${scriptVersion}`
  */
-const providerFnCache = new Map<string, Record<string, Function | null>>();
+let activeProviderWorkers = 0;
 
 function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, maxSize = MAX_CACHE_SIZE): void {
   if (cache.has(key)) {
@@ -237,7 +244,7 @@ export async function safeFetch(
   let currentInit: RequestInit = { ...init, redirect: 'manual' };
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const res = await fetch(currentUrl, currentInit);
+    const res = await fetchPinned(currentUrl, currentInit);
     const isRedirect = [301, 302, 303, 307, 308].includes(res.status);
     if (!isRedirect || !followRedirects) {
       return res;
@@ -254,8 +261,17 @@ export async function safeFetch(
       throw new Error(`Too many redirects while fetching ${rawUrl}`);
     }
 
+    const previousOrigin = new URL(currentUrl).origin;
     const nextUrl = new URL(location, currentUrl).toString();
     currentUrl = (await assertSafeRemoteUrl(nextUrl, allowHttp)).toString();
+
+    if (new URL(currentUrl).origin !== previousOrigin) {
+      const headers = new Headers(currentInit.headers);
+      headers.delete('authorization');
+      headers.delete('cookie');
+      headers.delete('proxy-authorization');
+      currentInit = { ...currentInit, headers };
+    }
 
     const method = (currentInit.method || 'GET').toUpperCase();
     if ([301, 302, 303].includes(res.status) && method !== 'GET' && method !== 'HEAD') {
@@ -268,6 +284,83 @@ export async function safeFetch(
   }
 
   throw new Error('Redirect handling exhausted');
+}
+
+async function fetchPinned(rawUrl: string, init: RequestInit): Promise<Response> {
+  const url = new URL(rawUrl);
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  let addresses: Array<{ address: string; family: number }>;
+  if (net.isIP(hostname)) {
+    if (isPrivateOrReservedIp(hostname)) throw new Error(`Blocked private or reserved IP: ${hostname}`);
+    addresses = [{ address: hostname, family: net.isIP(hostname) }];
+  } else {
+    addresses = await dns.lookup(hostname, { all: true });
+    if (!addresses.length || addresses.some((entry) => isPrivateOrReservedIp(entry.address))) {
+      throw new Error(`Blocked private or reserved address resolved for ${hostname}`);
+    }
+  }
+
+  const headers = new Headers(init.headers);
+  if (!headers.has('accept-encoding')) headers.set('accept-encoding', 'identity');
+  const requestHeaders: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    requestHeaders[key] = value;
+  });
+  const firstAddress = addresses[0];
+  const lookup = ((_host: string, options: { all?: boolean }, callback: (...args: unknown[]) => void) => {
+    if (options?.all) callback(null, addresses);
+    else callback(null, firstAddress.address, firstAddress.family);
+  }) as never;
+  const transport = url.protocol === 'https:' ? https : http;
+
+  return new Promise<Response>((resolve, reject) => {
+    const request = transport.request(
+      url,
+      {
+        method: init.method || 'GET',
+        headers: requestHeaders,
+        lookup,
+        agent: false,
+        ...(init.signal ? { signal: init.signal as AbortSignal } : {}),
+        ...(url.protocol === 'https:' && net.isIP(hostname) === 0 ? { servername: hostname } : {}),
+      },
+      (incoming) => {
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(incoming.headers)) {
+          if (Array.isArray(value)) {
+            for (const entry of value) responseHeaders.append(key, entry);
+          } else if (value !== undefined) {
+            responseHeaders.set(key, value);
+          }
+        }
+        const status = incoming.statusCode || 502;
+        const body = [204, 205, 304].includes(status)
+          ? null
+          : Readable.toWeb(incoming) as ReadableStream<Uint8Array>;
+        const response = new Response(body, {
+          status,
+          statusText: incoming.statusMessage,
+          headers: responseHeaders,
+        });
+        Object.defineProperty(response, 'url', { value: url.href });
+        resolve(response);
+      },
+    );
+
+    request.once('error', reject);
+    const body = init.body;
+    if (typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array) {
+      request.end(body);
+    } else if (body instanceof URLSearchParams) {
+      request.end(body.toString());
+    } else if (body instanceof ReadableStream) {
+      Readable.fromWeb(body as unknown as import('node:stream/web').ReadableStream).pipe(request);
+    } else if (body) {
+      request.destroy(new Error('Unsupported remote request body type.'));
+    } else {
+      request.end();
+    }
+  });
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -391,9 +484,29 @@ async function fetchManifestDocument(url: string, isCustom: boolean): Promise<Za
     throw new Error(`Failed to fetch manifest from ${url} (HTTP ${res.status})`);
   }
 
-  const data = (await res.json()) as ZangetsuManifest;
-  if (!data || !Array.isArray(data.sources)) {
+  let data: ZangetsuManifest;
+  try {
+    data = JSON.parse(await readBoundedText(res, MAX_MANIFEST_BYTES)) as ZangetsuManifest;
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('Invalid manifest format: response was not valid JSON.');
+    throw error;
+  }
+  if (!data || !Array.isArray(data.sources) || data.sources.length > 500) {
     throw new Error('Invalid manifest format: missing sources array');
+  }
+  if (
+    data.sources.some(
+      (source) =>
+        !source ||
+        typeof source.id !== 'string' ||
+        !/^[a-zA-Z0-9_-]{1,80}$/.test(source.id) ||
+        typeof source.name !== 'string' ||
+        typeof source.file !== 'string' ||
+        source.file.length > 2048 ||
+        typeof source.version !== 'string',
+    )
+  ) {
+    throw new Error('Invalid manifest format: a source entry is malformed.');
   }
 
   const baseUrl = url.substring(0, url.lastIndexOf('/'));
@@ -512,374 +625,236 @@ export async function getProviderScript(
     throw new Error(`Failed to download provider script from ${fileUrl} (HTTP ${res.status})`);
   }
 
-  const code = await res.text();
+  const code = await readBoundedText(res, MAX_PROVIDER_SCRIPT_BYTES);
   setBoundedCache(scriptCache, cacheKey, { code, timestamp: Date.now() });
-  // Invalidate compiled-fn cache when script refreshes
-  providerFnCache.delete(cacheKey);
   return code;
 }
 
-// ── Provider compilation (cached in node:vm) ──────────────────────────────────
+// ── Restricted provider execution ────────────────────────────────────────────
 
-function buildProviderFunctions(
-  providerId: string,
-  version: string,
-  code: string,
-  customRepoUrl?: string,
-): Record<string, Function | null> {
-  const fnKey = `${customRepoUrl || 'default'}:${providerId}:${version}`;
-  const existing = providerFnCache.get(fnKey);
-  if (existing) return existing;
-
-  const host = Object.create(null) as Record<string, any>;
-  host.__SOURCE_ID = providerId;
-  host.__providers = Object.create(null);
-  host.__extractors = Object.create(null);
-  host.URL = URL;
-  host.URLSearchParams = URLSearchParams;
-  host.atob = (s: string) => Buffer.from(String(s), 'base64').toString('binary');
-  host.btoa = (s: string) => Buffer.from(String(s), 'binary').toString('base64');
-
-  // Sandboxed fetch with SSRF validation and AbortController timeout kept active through text()
-  host.__fetch = async function (_src: string, u: string, opts: any = {}) {
-    opts = opts || {};
-    const targetUrl = String(u);
-    await assertSafeRemoteUrl(targetUrl, true);
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SANDBOX_FETCH_TIMEOUT_MS);
-
-    const headers = Object.assign(
-      {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-        Accept: '*/*',
-      },
-      opts.headers || {},
-    );
-
-    const init: RequestInit = {
-      method: opts.method || 'GET',
-      headers,
-      body: opts.body,
-      signal: controller.signal,
-    };
-
-    try {
-      const r = await safeFetch(targetUrl, init, {
-        allowHttp: true,
-        followRedirects: opts.followRedirects !== false,
-      });
-      const text = await r.text();
-      const hdrs: Record<string, string> = {};
-      r.headers.forEach((val, key) => {
-        hdrs[key] = val;
-      });
-      return {
-        ok: r.ok,
-        status: r.status,
-        statusText: r.statusText,
-        headers: hdrs,
-        url: r.url,
-        body: text,
-        text: async () => text,
-        json: async () => JSON.parse(text),
-      };
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        throw new Error(`Request to ${targetUrl} timed out after ${SANDBOX_FETCH_TIMEOUT_MS}ms`);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-
-  host.__console = (_src: string, level: string, logArgs: any[]) => {
-    if (level === 'error') console.error(`[${_src}]`, ...logArgs);
-  };
-
-  /**
-   * Native video extractor helper.
-   * Supports common embed types (RabbitStream, MegaCloud, DoodStream, etc.)
-   */
-  host.__extractVideo = async function (_src: string, url: string, type?: string, opts: any = {}) {
-    const targetUrl = String(url);
-    await assertSafeRemoteUrl(targetUrl, true);
-
-    // RabbitStream / MegaCloud / Dokicloud often share the same extraction logic
-    if (
-      type === 'rabbit' ||
-      type === 'megacloud' ||
-      targetUrl.includes('megacloud.tv') ||
-      targetUrl.includes('dokicloud.one') ||
-      targetUrl.includes('rabbitstream.net')
-    ) {
-      try {
-        // Basic extraction for Rabbit/Mega: fetch the embed and look for sources
-        const res = await host.__fetch(_src, targetUrl, { headers: opts.headers });
-        const html = res.body;
-
-        // This is a simplified version. Real RabbitStream extraction involves
-        // complex key exchanges and decryption.
-        // We'll provide a placeholder or try to find common patterns.
-        const match = html.match(/sources:\s*(\[.*?\])/);
-        if (match) {
-          return JSON.parse(match[1]);
-        }
-
-        // If not found in HTML, it might be in a separate JSON call
-        const idMatch = targetUrl.match(/embed-\d+\/([^?#]+)/);
-        if (idMatch) {
-          const id = idMatch[1];
-          const apiUrl = targetUrl.includes('megacloud')
-            ? `https://megacloud.tv/embed-2/ajax/e-1/getSources?id=${id}`
-            : `https://rabbitstream.net/ajax/v2/embed-4/getSources?id=${id}`;
-
-          const apiRes = await host.__fetch(_src, apiUrl, {
-            headers: { 'X-Requested-With': 'XMLHttpRequest', Referer: targetUrl },
-          });
-          return JSON.parse(apiRes.body);
-        }
-      } catch (err) {
-        console.warn(`[${_src}] Rabbit/Mega extraction failed:`, err);
-      }
-    }
-
-    // DoodStream
-    if (type === 'dood' || targetUrl.includes('dood')) {
-      try {
-        const res = await host.__fetch(_src, targetUrl);
-        const html = res.body;
-        const md = html.match(/\?token=([^&"']+)/);
-        const pass = html.match(/\/pass_md5\/([^"']+)/);
-        if (md && pass) {
-          const passUrl = `https://d0000d.com/pass_md5/${pass[1]}`;
-          const passRes = await host.__fetch(_src, passUrl, { headers: { Referer: targetUrl } });
-          const finalUrl = `${passRes.body}${Math.random().toString(36).substring(2)}?token=${md[1]}&expiry=${Date.now()}`;
-          return [{ url: finalUrl, quality: 'Auto', container: 'mp4' }];
-        }
-      } catch (err) {
-        console.warn(`[${_src}] DoodStream extraction failed:`, err);
-      }
-    }
-
-    return Promise.reject(
-      `Extraction for type "${type || 'unknown'}" is not yet fully implemented or supported for URL: ${targetUrl}`,
-    );
-  };
-
-  host.htmlText = (html: string) => {
-    if (!html) return '';
-    return String(html)
-      .replace(/<[^>]*>/g, '')
-      .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
-      .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
-      .replace(/&nbsp;/g, ' ')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&apos;/g, "'")
-      .replace(/\s+/g, ' ')
-      .trim();
-  };
-
-  /**
-   * Extremely lightweight "Cheerio-lite" parser using Regex.
-   * Scrapers need to find links, images, and text inside tags.
-   */
-  host.loadHtml = (html: string) => {
-    const s = String(html);
-    return {
-      find: (selector: string) => {
-        // Very basic selector support: tag, .class, #id
-        let regex: RegExp;
-        if (selector.startsWith('.')) {
-          regex = new RegExp(
-            `<\\w+[^>]*class=["'][^"']*${selector.substring(1)}[^"']*["'][^>]*>([\\s\\S]*?)<\\/\\w+>`,
-            'gi',
-          );
-        } else if (selector.startsWith('#')) {
-          regex = new RegExp(
-            `<\\w+[^>]*id=["']${selector.substring(1)}["'][^>]*>([\\s\\S]*?)<\\/\\w+>`,
-            'gi',
-          );
-        } else {
-          regex = new RegExp(`<${selector}[^>]*>([\\s\\S]*?)<\\/${selector}>`, 'gi');
-        }
-
-        const results: any[] = [];
-        let match;
-        while ((match = regex.exec(s)) !== null) {
-          const content = match[1];
-          const fullTag = match[0];
-          results.push({
-            text: () => host.htmlText(content),
-            html: () => content,
-            attr: (name: string) => {
-              const attrMatch = fullTag.match(new RegExp(`${name}=["']([^"']*)["']`, 'i'));
-              return attrMatch ? attrMatch[1] : null;
-            },
-          });
-        }
-
-        const api = results as any;
-        api.first = () => results[0] || { text: () => '', html: () => '', attr: () => null };
-        api.attr = (name: string) => api.first().attr(name);
-        api.text = () => api.first().text();
-        return api;
-      },
-    };
-  };
-
-  host.absUrl = (href: string, base: string) => {
-    if (!href) return '';
-    if (/^https?:\/\//i.test(href)) return href;
-    if (href.startsWith('//')) return 'https:' + href;
-    if (!base) return href;
-    if (href.startsWith('/')) {
-      const m = base.match(/^(https?:\/\/[^/]+)/i);
-      return m ? m[1] + href : href;
-    }
-    return base.replace(/\/$/, '') + '/' + href;
-  };
-
-  host.unpackJs = (sourceText: string) => {
-    const s = String(sourceText);
-    const open = s.indexOf("}('");
-    const close = s.indexOf(".split('|'),0,{}))");
-    if (open === -1 || close <= open) return s;
-    const body = s.slice(open + 3, close);
-    let end = 0;
-    while (end < body.length && body.charAt(end) !== "'") {
-      end += body.charAt(end) === '\\' ? 2 : 1;
-    }
-    if (body.charAt(end + 1) !== ',') return s;
-    const payload = body.slice(0, end).replace(/\\'/g, "'");
-    const tail = body.slice(end + 2);
-    let radix = parseInt(tail, 10);
-    if (!(radix >= 2 && radix <= 62)) radix = 62;
-    const dictStart = tail.indexOf("'");
-    const dictEnd = tail.lastIndexOf("'");
-    if (dictStart === -1 || dictEnd <= dictStart) return s;
-    const dict = tail.slice(dictStart + 1, dictEnd).split('|');
-    const unbase = (t: string) => {
-      let a = 0;
-      for (const c of t) {
-        const d =
-          c <= '9' ? c.charCodeAt(0) - 48 : c >= 'a' ? c.charCodeAt(0) - 87 : c.charCodeAt(0) - 29;
-        if (d >= radix) return -1;
-        a = a * radix + d;
-      }
-      return a;
-    };
-    return payload.replace(/[0-9A-Za-z]+/g, (k) => {
-      const i = unbase(k);
-      return i >= 0 && i < dict.length && dict[i] !== '' ? dict[i] : k;
-    });
-  };
-
-  host.sha256Hex = async (message: string) =>
-    nodeCrypto.createHash('sha256').update(String(message)).digest('hex');
-
-  host.aesCtrDecrypt = async (opts: { keyHex: string; counterHex: string; dataB64: string }) => {
-    try {
-      if (
-        !opts ||
-        typeof opts.keyHex !== 'string' ||
-        typeof opts.counterHex !== 'string' ||
-        typeof opts.dataB64 !== 'string'
-      ) {
-        throw new Error('Invalid AES-CTR parameters');
-      }
-      const key = Buffer.from(opts.keyHex, 'hex');
-      const ctr = Buffer.from(opts.counterHex, 'hex');
-      if (key.length !== 32) {
-        throw new Error(`Invalid AES-256 key length (${key.length} bytes, expected 32)`);
-      }
-      if (ctr.length !== 16) {
-        throw new Error(`Invalid AES-CTR IV length (${ctr.length} bytes, expected 16)`);
-      }
-      const data = Buffer.from(opts.dataB64, 'base64');
-      const d = nodeCrypto.createDecipheriv('aes-256-ctr', key, ctr);
-      return Buffer.concat([d.update(data), d.final()]).toString('utf8');
-    } catch (err: any) {
-      throw new Error(`AES-CTR decryption failed: ${err?.message || 'invalid input'}`);
-    }
-  };
-
-  host.aesCbcDecrypt = async (opts: { keyHex: string; ivHex: string; dataB64: string }) => {
-    try {
-      if (
-        !opts ||
-        typeof opts.keyHex !== 'string' ||
-        typeof opts.ivHex !== 'string' ||
-        typeof opts.dataB64 !== 'string'
-      ) {
-        throw new Error('Invalid AES-CBC parameters');
-      }
-      const key = Buffer.from(opts.keyHex, 'hex');
-      const iv = Buffer.from(opts.ivHex, 'hex');
-      const data = Buffer.from(opts.dataB64, 'base64');
-      const d = nodeCrypto.createDecipheriv('aes-256-cbc', key, iv);
-      d.setAutoPadding(true);
-      return Buffer.concat([d.update(data), d.final()]).toString('utf8');
-    } catch (err: any) {
-      throw new Error(`AES-CBC decryption failed: ${err?.message || 'invalid input'}`);
-    }
-  };
-
-  host.md5Hex = (message: string) =>
-    nodeCrypto.createHash('md5').update(String(message)).digest('hex');
-
-  host.base64ToBytes = (b64: string) => Array.from(Buffer.from(String(b64), 'base64'));
-  host.bytesToHex = (bytes: number[]) => Buffer.from(bytes).toString('hex');
-  host.bytesToB64 = (bytes: number[]) => Buffer.from(bytes).toString('base64');
-
-  const wrapped = `(function() {
-    var fetch = function(u, o) { return __fetch(__SOURCE_ID, u, o); };
-    var extractVideo = function(u, t, o) { return __extractVideo(__SOURCE_ID, u, t, o); };
-    var console = {
-      log:   function() { __console(__SOURCE_ID, 'log',   Array.from(arguments)); },
-      warn:  function() { __console(__SOURCE_ID, 'warn',  Array.from(arguments)); },
-      error: function() { __console(__SOURCE_ID, 'error', Array.from(arguments)); }
-    };
-
-    ${code}
-
-    __providers[__SOURCE_ID] = {
-      getInfo:         typeof getInfo         === 'function' ? getInfo         : null,
-      getHome:         typeof getHome         === 'function' ? getHome         : null,
-      search:          typeof search          === 'function' ? search          : null,
-      popular:         typeof popular         === 'function' ? popular         : null,
-      getDetail:       typeof getDetail       === 'function' ? getDetail       : null,
-      getEpisodes:     typeof getEpisodes     === 'function' ? getEpisodes     : null,
-      getVideoSources: typeof getVideoSources === 'function' ? getVideoSources : null,
-      getSettings:     typeof getSettings     === 'function' ? getSettings     : null,
-    };
-  })();`;
-
-  const context = vm.createContext(host, {
-    name: `provider:${providerId}`,
-    codeGeneration: { strings: false, wasm: false },
-  });
-  const script = new vm.Script(wrapped, { filename: `provider-${providerId}.js` });
-  script.runInContext(context, { timeout: VM_INIT_TIMEOUT_MS });
-
-  const provider = host.__providers[providerId] as Record<string, Function | null> | undefined;
-  if (!provider) throw new Error(`Provider "${providerId}" failed to initialize.`);
-
-  setBoundedCache(providerFnCache, fnKey, provider);
-  return provider;
+function normalizeRepoIdentity(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  const path = parsed.pathname.replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase();
+  return parsed.origin.toLowerCase() + path;
 }
 
+function assertTrustedProviderRepo(customRepoUrl?: string): void {
+  if (!customRepoUrl || process.env.NODE_ENV !== 'production') return;
+  const configured = (process.env.TEA_TRUSTED_PROVIDER_REPOS || OFFICIAL_REPO_URL)
+    .split(';')
+    .map((value) => value.trim())
+    .filter(Boolean);
+  const trusted = new Set(configured.map((value) => normalizeRepoIdentity(value)));
+  if (!trusted.has(normalizeRepoIdentity(customRepoUrl))) {
+    throw new Error('This provider repository is not trusted by the server. Add it to TEA_TRUSTED_PROVIDER_REPOS.');
+  }
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  const statedLength = Number(response.headers.get('content-length') || 0);
+  if (statedLength > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Remote response is too large.');
+  }
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel();
+        throw new Error('Remote response is too large.');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const result = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(result);
+}
+
+async function brokerProviderFetch(
+  message: Record<string, unknown>,
+  child: ReturnType<typeof fork>,
+  transferState: { calls: number; bytes: number; controllers: Map<number, AbortController> },
+): Promise<void> {
+  const id = Number(message.id);
+  const sendResult = (payload: Record<string, unknown>) => {
+    try {
+      child.send({ type: 'fetch-result', id, ...payload });
+    } catch {
+      // The worker may have exited after the request was sent.
+    }
+  };
+  if (!Number.isSafeInteger(id) || id < 1) return;
+  if (transferState.calls >= MAX_PROVIDER_FETCHES) {
+    sendResult({ error: 'Provider exceeded its network request budget.' });
+    return;
+  }
+  transferState.calls += 1;
+
+  const rawUrl = typeof message.url === 'string' ? message.url : '';
+  const method = typeof message.method === 'string' ? message.method.toUpperCase() : 'GET';
+  if (rawUrl.length > 8192 || !['GET', 'HEAD', 'POST'].includes(method)) {
+    sendResult({ error: 'Invalid provider network request.' });
+    return;
+  }
+
+  const headers = new Headers();
+  if (message.headers && typeof message.headers === 'object' && !Array.isArray(message.headers)) {
+    const entries = Object.entries(message.headers as Record<string, unknown>);
+    if (entries.length > 64) {
+      sendResult({ error: 'Provider sent too many request headers.' });
+      return;
+    }
+    try {
+      for (const [name, value] of entries) {
+        if (!/^[!#$%&'*+.^_|~0-9A-Za-z-]+$/.test(name) || typeof value !== 'string' || value.length > 4096) {
+          throw new Error('Invalid provider request header.');
+        }
+        if (!['host', 'connection', 'content-length', 'transfer-encoding'].includes(name.toLowerCase())) {
+          headers.set(name, value);
+        }
+      }
+    } catch {
+      sendResult({ error: 'Invalid provider request headers.' });
+      return;
+    }
+  }
+
+  let body: string | undefined;
+  if (typeof message.body === 'string') {
+    if (message.body.length > 128 * 1024 || method !== 'POST') {
+      sendResult({ error: 'Invalid provider request body.' });
+      return;
+    }
+    body = message.body;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), SANDBOX_FETCH_TIMEOUT_MS);
+  transferState.controllers.set(id, controller);
+  try {
+    const response = await safeFetch(
+      rawUrl,
+      { method, headers, body, signal: controller.signal },
+      { allowHttp: true },
+    );
+    const text = await readBoundedText(response, MAX_PROVIDER_FETCH_BYTES);
+    transferState.bytes += Buffer.byteLength(text, 'utf8');
+    if (transferState.bytes > MAX_PROVIDER_TOTAL_BYTES) {
+      sendResult({ error: 'Provider exceeded its network response budget.' });
+      return;
+    }
+    sendResult({
+      response: {
+        ok: response.ok,
+        status: response.status,
+        statusText: response.statusText,
+        headers: Object.fromEntries(response.headers.entries()),
+        url: response.url || rawUrl,
+        body: text,
+      },
+    });
+  } catch (error) {
+    const text = error instanceof Error ? error.message : 'Provider request failed.';
+    sendResult({ error: text.slice(0, 1_000) });
+  } finally {
+    clearTimeout(timer);
+    transferState.controllers.delete(id);
+  }
+}
+
+async function executeInRestrictedWorker(
+  providerId: string,
+  method: string,
+  args: unknown[],
+  code: string,
+): Promise<unknown> {
+  const nodeMajor = Number.parseInt(process.versions.node.split('.')[0] || '0', 10);
+  if (nodeMajor < 26) {
+    throw new Error('Provider isolation requires Node.js 26 or newer.');
+  }
+  if (activeProviderWorkers >= MAX_ACTIVE_PROVIDER_WORKERS) {
+    throw new Error('Provider workers are busy. Try again shortly.');
+  }
+
+  activeProviderWorkers += 1;
+  const workerPath = join(process.cwd(), 'src', 'services', 'providerWorker.mjs');
+  const runtimePath = join(process.cwd(), 'src', 'services', 'providerRuntime.mjs');
+  const childEnv: Record<string, string> = {};
+  for (const key of ['PATH', 'Path', 'SystemRoot', 'SYSTEMROOT', 'WINDIR']) {
+    if (process.env[key]) childEnv[key] = process.env[key];
+  }
+
+  let child: ReturnType<typeof fork>;
+  try {
+    child = fork(/* turbopackIgnore: true */ workerPath, [], {
+      execPath: process.execPath,
+      execArgv: [
+        '--permission',
+        '--disable-sigusr1',
+        '--max-old-space-size=128',
+        '--allow-fs-read=' + runtimePath,
+      ],
+      cwd: process.cwd(),
+      env: childEnv as NodeJS.ProcessEnv,
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+  } catch (error) {
+    activeProviderWorkers = Math.max(0, activeProviderWorkers - 1);
+    throw error;
+  }
+
+  return new Promise<unknown>((resolve, reject) => {
+    const transferState = { calls: 0, bytes: 0, controllers: new Map<number, AbortController>() };
+    let settled = false;
+    const timer = setTimeout(() => finish(new Error('Provider timed out after ' + METHOD_TIMEOUT_MS + 'ms.')), METHOD_TIMEOUT_MS);
+    const finish = (error?: Error, result?: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const controller of transferState.controllers.values()) controller.abort();
+      transferState.controllers.clear();
+      activeProviderWorkers = Math.max(0, activeProviderWorkers - 1);
+      child.kill();
+      if (error) reject(error);
+      else resolve(result);
+    };
+
+    child.on('message', (message: unknown) => {
+      if (!message || typeof message !== 'object') return;
+      const event = message as Record<string, unknown>;
+      if (event.type === 'fetch') {
+        void brokerProviderFetch(event, child, transferState);
+      } else if (event.type === 'result') {
+        if (event.success === true) finish(undefined, event.result);
+        else finish(new Error(typeof event.error === 'string' ? event.error : 'Provider execution failed.'));
+      }
+    });
+    child.once('error', (error) => finish(error));
+    child.once('exit', (code) => {
+      if (!settled) finish(new Error('Provider worker exited unexpectedly (' + (code ?? 'unknown') + ').'));
+    });
+    child.send({ type: 'run', payload: { providerId, code, method, args } }, (error) => {
+      if (error) finish(error);
+    });
+  });
+}
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /**
- * Execute a single provider method with timeout + compiled-fn caching.
- * Subsequent calls to the same provider reuse the compiled functions — no re-eval.
+ * Execute remote provider code in a permission-restricted child process.
  */
 export async function executeProviderMethod(
   providerId: string,
@@ -887,9 +862,16 @@ export async function executeProviderMethod(
   args: any[] = [],
   customRepoUrl?: string,
 ): Promise<any> {
+  if (typeof providerId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(providerId)) {
+    throw new Error('Invalid provider id.');
+  }
   if (!ALLOWED_PROVIDER_METHODS.has(method)) {
     throw new Error(`Method "${method}" is not allowed.`);
   }
+  if (!Array.isArray(args) || args.length > 16 || Buffer.byteLength(JSON.stringify(args), 'utf8') > 64 * 1024) {
+    throw new Error('Invalid or oversized provider arguments.');
+  }
+  assertTrustedProviderRepo(customRepoUrl);
 
   const manifest = await getManifest(customRepoUrl);
   const source = manifest.sources.find((s) => s.id === providerId);
@@ -898,16 +880,5 @@ export async function executeProviderMethod(
   }
 
   const code = await getProviderScript(source, customRepoUrl);
-  const provider = buildProviderFunctions(providerId, source.version, code, customRepoUrl);
-
-  const targetFn = provider[method];
-  if (typeof targetFn !== 'function') {
-    throw new Error(`Method "${method}" not implemented by "${providerId}".`);
-  }
-
-  return withTimeout(
-    Promise.resolve(targetFn.apply(provider, args)),
-    METHOD_TIMEOUT_MS,
-    `${providerId}.${method}`,
-  );
+  return executeInRestrictedWorker(providerId, method, args, code);
 }

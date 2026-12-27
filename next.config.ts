@@ -5,6 +5,9 @@ const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   compress: true,
+  outputFileTracingIncludes: {
+    '/api/providers/execute': ['./src/services/providerWorker.mjs', './src/services/providerRuntime.mjs'],
+  },
 
   /* ─── Image optimisation ─────────────────────────────────── */
   images: {

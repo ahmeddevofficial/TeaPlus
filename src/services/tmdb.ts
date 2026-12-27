@@ -9,11 +9,7 @@ import type {
 import { DUPAHIYA_RECOMMENDATIONS } from '@/data/fallbackMedia';
 import { DEFAULT_LANGUAGE_CODE, findLanguage } from '@/data/languages';
 
-// TMDB API key is injected via NEXT_PUBLIC_TMDB_API_KEY or TMDB_API_KEY.
-const TMDB_API_KEY =
-  process.env.NEXT_PUBLIC_TMDB_API_KEY ||
-  process.env.TMDB_API_KEY ||
-  'aa2cc9486c0a47e331576c9a49f07050';
+// The API key stays on the server. Browser callers use the same-origin API route.
 const BASE_URL = 'https://api.themoviedb.org/3';
 const IMAGE_BASE_W780 = 'https://image.tmdb.org/t/p/w780';
 const IMAGE_BASE_W500 = 'https://image.tmdb.org/t/p/w500';
@@ -187,18 +183,6 @@ const CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes client-side TTL
 
 // Fetch helper with caching, in-flight deduplication and error tolerance
 async function fetchTmdb(endpoint: string, params: Record<string, string> = {}) {
-  const activeKey =
-    TMDB_API_KEY ||
-    (typeof process !== 'undefined'
-      ? process.env.NEXT_PUBLIC_TMDB_API_KEY || process.env.TMDB_API_KEY
-      : undefined);
-
-  if (!activeKey) {
-    throw new Error(
-      'TMDB_API_KEY is not set. Create a .env.local file (copy .env.example) and add your TMDB API key.',
-    );
-  }
-
   let locale = 'en-US';
   if (typeof window !== 'undefined') {
     try {
@@ -229,10 +213,24 @@ async function fetchTmdb(endpoint: string, params: Record<string, string> = {}) 
     return IN_FLIGHT_REQUESTS.get(cacheKey);
   }
 
-  const url = new URL(`${BASE_URL}${endpoint}`);
-  url.searchParams.set('api_key', activeKey);
-  url.searchParams.set('language', locale);
-  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+  let url: URL;
+  if (typeof window === 'undefined') {
+    const apiKey = process.env.TMDB_API_KEY;
+    if (!apiKey) {
+      throw new Error(
+        'TMDB_API_KEY is not set. Create a .env.local file (copy .env.example) and add your TMDB API key.',
+      );
+    }
+    url = new URL(`${BASE_URL}${endpoint}`);
+    url.searchParams.set('api_key', apiKey);
+    url.searchParams.set('language', locale);
+    Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+  } else {
+    url = new URL('/api/tmdb', window.location.origin);
+    url.searchParams.set('endpoint', endpoint);
+    url.searchParams.set('language', locale);
+    Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+  }
 
   const fetchPromise = (async () => {
     try {

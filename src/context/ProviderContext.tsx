@@ -467,10 +467,10 @@ export const ProviderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
         return sources.map((s: any) => {
           let playUrl = s.url;
-          // If stream has headers, route through our stream proxy
-          if (s.headers && Object.keys(s.headers).length > 0) {
-            playUrl = `/api/providers/proxy?url=${encodeURIComponent(s.url)}&headers=${encodeURIComponent(
-              JSON.stringify(s.headers),
+          // Headers stay encrypted on the server; browser URLs only carry an opaque session.
+          if (typeof s.proxySession === 'string') {
+            playUrl = `/api/providers/proxy?url=${encodeURIComponent(s.url)}&session=${encodeURIComponent(
+              s.proxySession,
             )}`;
           }
 
@@ -478,7 +478,7 @@ export const ProviderProvider: React.FC<{ children: React.ReactNode }> = ({ chil
             url: playUrl,
             quality: s.quality || 'Auto',
             container: s.container || (playUrl.includes('.m3u8') ? 'hls' : 'mp4'),
-            headers: s.headers,
+            headers: undefined,
             kind: s.kind,
             audioLang: s.audioLang,
             subtitles: s.subtitles || [],

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo, useCallback, use } from 'react';
+import Hls from 'hls.js';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { getFullMediaDetails } from '@/services/tmdb';
@@ -546,16 +547,16 @@ export default function WatchPlayerPage({ params }: { params: Promise<{ id: stri
       : selectedSource.url;
 
     if (!isTranscoding && selectedSource.url.includes('.m3u8')) {
-      if (window.Hls && window.Hls.isSupported()) {
+      if (Hls.isSupported()) {
         if (hlsRef.current) hlsRef.current.destroy();
-        const hls = new window.Hls({ enableWorker: true, lowLatencyMode: true });
+        const hls = new Hls({ enableWorker: true, lowLatencyMode: true });
         hls.loadSource(selectedSource.url);
         hls.attachMedia(video);
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
           video.play().catch(() => {});
           setIsPlaying(true);
         });
-        hls.on(window.Hls.Events.ERROR, (_event: unknown, data: { fatal?: boolean }) => {
+        hls.on(Hls.Events.ERROR, (_event: string, data: { fatal?: boolean }) => {
           if (data.fatal) {
             setPlaybackError(true);
             setIsPreBuffering(false);

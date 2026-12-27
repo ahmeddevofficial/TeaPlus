@@ -137,6 +137,7 @@ export default function LibraryPage() {
               </button>
             ))}
             <Link href="/browse">Explore catalog</Link>
+            <Link href="/local">Local media</Link>
           </nav>
           <div className="library-content">
             {/* Header Controls Bar */}

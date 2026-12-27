@@ -1,11 +1,12 @@
 import { NextResponse } from 'next/server';
 import { assertSafeRemoteUrl, safeFetch } from '@/services/providerRunner';
+import { readProxyHeaderSession } from '@/services/proxyHeaderSessions';
 
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     let targetUrl = searchParams.get('url');
-    let headersParam = searchParams.get('headers');
+    let sessionParam = searchParams.get('session');
 
     if (!targetUrl) {
       return new NextResponse('Missing target URL', { status: 400 });
@@ -16,13 +17,7 @@ export async function GET(request: Request) {
     // Iteratively unwrap nested proxy URLs to find the actual remote source
     // This fixes 502/403 errors when the rewriter or scraper produces nested /api/providers/proxy?url=...
     let currentTargetUrl = targetUrl;
-    let currentHeadersParam: string | null = null;
-
-    // Get all headers params as the log shows they can be duplicated
-    const allHeadersParams = searchParams.getAll('headers');
-    if (allHeadersParams.length > 0) {
-      currentHeadersParam = allHeadersParams[allHeadersParams.length - 1]; // Take the last one
-    }
+    let currentSessionParam: string | null = sessionParam;
 
     for (let i = 0; i < 5; i++) {
       if (
@@ -34,14 +29,11 @@ export async function GET(request: Request) {
           const urlObj = new URL(currentTargetUrl, requestOrigin);
           const nestedUrl = urlObj.searchParams.get('url');
 
-          // Check for duplicated headers in nested query too
-          const nestedHeaders = urlObj.searchParams.getAll('headers');
+          const nestedSession = urlObj.searchParams.get('session');
 
           if (nestedUrl && nestedUrl !== currentTargetUrl) {
             currentTargetUrl = nestedUrl;
-            if (nestedHeaders.length > 0) {
-              currentHeadersParam = nestedHeaders[nestedHeaders.length - 1];
-            }
+            if (nestedSession) currentSessionParam = nestedSession;
           } else {
             break;
           }
@@ -54,7 +46,7 @@ export async function GET(request: Request) {
     }
 
     targetUrl = currentTargetUrl;
-    headersParam = currentHeadersParam;
+    sessionParam = currentSessionParam;
 
     // Final sanity check: targetUrl must be absolute and remote
     if (!targetUrl.startsWith('http')) {
@@ -86,9 +78,12 @@ export async function GET(request: Request) {
       'Sec-Fetch-Dest': 'video',
     };
 
-    if (headersParam) {
+    if (searchParams.has('headers')) {
+      return new NextResponse('Stream headers must use an encrypted proxy session.', { status: 400 });
+    }
+    if (sessionParam) {
       try {
-        const extraHeaders = JSON.parse(headersParam);
+        const extraHeaders = readProxyHeaderSession(sessionParam);
         // Normalize keys to lowercase for consistent overriding
         for (const [key, value] of Object.entries(extraHeaders)) {
           const lowerKey = key.toLowerCase();
@@ -100,7 +95,7 @@ export async function GET(request: Request) {
           parsedHeaders[key] = value as string;
         }
       } catch (e) {
-        // Ignore parse error
+        return new NextResponse('Invalid or expired proxy session.', { status: 400 });
       }
     }
 
@@ -143,7 +138,15 @@ export async function GET(request: Request) {
       (await isM3U8Content(res));
 
     if (isM3U8) {
+      const statedLength = Number(res.headers.get('content-length') || 0);
+      if (statedLength > 2 * 1024 * 1024) {
+        await res.body?.cancel().catch(() => {});
+        return new NextResponse('Playlist is too large.', { status: 413 });
+      }
       const text = await res.text();
+      if (text.length > 2 * 1024 * 1024) {
+        return new NextResponse('Playlist is too large.', { status: 413 });
+      }
       const baseUrl = new URL(res.url); // Use the final URL after redirects
 
       // Rewrite segment URLs and nested playlist URLs
@@ -158,9 +161,8 @@ export async function GET(request: Request) {
             return line.replace(/URI=["']([^"']+)["']/g, (match, uri) => {
               const fullUrl = new URL(uri, baseUrl).toString();
               if (fullUrl.includes('/api/providers/proxy')) return match;
-              return `URI="/api/providers/proxy?url=${encodeURIComponent(
-                fullUrl,
-              )}&headers=${encodeURIComponent(JSON.stringify(parsedHeaders))}"`;
+              const sessionPart = sessionParam ? `&session=${encodeURIComponent(sessionParam)}` : '';
+              return `URI="/api/providers/proxy?url=${encodeURIComponent(fullUrl)}${sessionPart}"`;
             });
           }
 
@@ -168,9 +170,8 @@ export async function GET(request: Request) {
           const fullUrl = new URL(trimmed, baseUrl).toString();
           if (fullUrl.includes('/api/providers/proxy')) return line;
 
-          return `/api/providers/proxy?url=${encodeURIComponent(fullUrl)}&headers=${encodeURIComponent(
-            JSON.stringify(parsedHeaders),
-          )}`;
+          const sessionPart = sessionParam ? `&session=${encodeURIComponent(sessionParam)}` : '';
+          return `/api/providers/proxy?url=${encodeURIComponent(fullUrl)}${sessionPart}`;
         })
         .join('\n');
 
@@ -188,7 +189,7 @@ export async function GET(request: Request) {
     const responseHeaders: Record<string, string> = {
       'Content-Type': contentType || 'video/MP2T',
       'Access-Control-Allow-Origin': '*',
-      'Cache-Control': 'public, max-age=3600',
+      'Cache-Control': 'no-store',
     };
 
     // Forward range response headers

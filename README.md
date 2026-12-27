@@ -27,7 +27,7 @@ Tea+ is a Next.js media discovery and playback interface with a dark, cinematic 
 
 ### Requirements
 
-- Node.js 20.9 or newer
+- Node.js 22.13 or newer (provider isolation uses Node's permission model)
 - npm
 - FFmpeg and FFprobe for browser transcoding and duration detection
 
@@ -49,9 +49,23 @@ TMDB_API_KEY=your_tmdb_api_key
 
 # Optional absolute path to the FFmpeg executable
 # FFMPEG_PATH=C:/ffmpeg/bin/ffmpeg.exe
+
+# Optional: enable the local media page with a folder and a random 32+ character token
+# MEDIA_STORAGE_DIR=D:/Videos
+# MEDIA_ACCESS_TOKEN=replace-with-a-long-random-secret
+
+# Set a random 32+ character secret in production for encrypted provider stream headers
+# TEA_PROXY_SESSION_SECRET=replace-with-another-long-random-secret
+
+# Optional semicolon-separated GitHub repos permitted to run custom providers
+# TEA_TRUSTED_PROVIDER_REPOS=https://github.com/owner/provider-repo
 ```
 
 Without a TMDB key, Tea+ uses its bundled fallback catalog. Get a key from [TMDB](https://www.themoviedb.org/settings/api) if you want live metadata. Keep keys in your local environment file.
+
+TMDB requests go through the same-origin server API, so the key is never sent to the browser. Local media is optional: set both `MEDIA_STORAGE_DIR` and `MEDIA_ACCESS_TOKEN`, restart the server, and open **Library → Local media**. The media page supports MP4, MKV, MOV, AVI, MPEG, and WebM files. The token is used to unlock a short lived browser session; it is not stored in browser local storage.
+
+Provider scripts run in a child process with filesystem and network permissions restricted. The built-in provider repository is trusted by default. Custom repositories must be listed in `TEA_TRUSTED_PROVIDER_REPOS` before their code can execute. In production, set `TEA_PROXY_SESSION_SECRET` so provider-specific stream headers can be carried in encrypted, expiring tokens.
 
 ### Run
 
@@ -79,6 +93,7 @@ Profile, library, preferences, and pass selections are stored in the browser. Su
 | `npm run type-check`   | Check TypeScript types       |
 | `npm run lint`         | Run ESLint                   |
 | `npm run format:check` | Check formatting             |
+| `npm test`             | Run provider runtime regression tests |
 
 ## Project layout
 

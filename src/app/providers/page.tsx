@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import Link from 'next/link';
 import { Navbar } from '@/components/Navbar';
 import { Footer } from '@/components/Footer';
@@ -9,6 +9,15 @@ import { useProviders } from '@/context/ProviderContext';
 import { useWatchlist } from '@/context/WatchlistContext';
 import type { ZangetsuSource } from '@/types/provider';
 import { PuzzleIcon, SearchIcon, CloseIcon, PlusIcon } from '@/components/Icons';
+
+type ProviderHealth = {
+  success: boolean;
+  msg: string;
+  latencyMs: number;
+  checkedAt: string;
+};
+
+const PROVIDER_HEALTH_KEY = 'tea_provider_health_v1';
 
 export default function ProvidersPage() {
   const { watchlist } = useWatchlist();
@@ -37,6 +46,62 @@ export default function ProvidersPage() {
   const [testResults, setTestResults] = useState<Record<string, { success: boolean; msg: string }>>(
     {},
   );
+  const [healthRecords, setHealthRecords] = useState<Record<string, ProviderHealth>>({});
+
+  useEffect(() => {
+    try {
+      const stored: unknown = JSON.parse(localStorage.getItem(PROVIDER_HEALTH_KEY) || '{}');
+      if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return;
+      const valid = Object.fromEntries(
+        Object.entries(stored).filter(([, value]) => {
+          if (!value || typeof value !== 'object') return false;
+          const record = value as Record<string, unknown>;
+          return (
+            typeof record.success === 'boolean' &&
+            typeof record.msg === 'string' &&
+            typeof record.latencyMs === 'number' &&
+            typeof record.checkedAt === 'string'
+          );
+        }),
+      ) as Record<string, ProviderHealth>;
+      setHealthRecords(valid);
+      setTestResults(
+        Object.fromEntries(
+          Object.entries(valid).map(([id, record]) => [
+            id,
+            {
+              success: record.success,
+              msg: `${record.msg} · ${record.latencyMs} ms · checked ${new Date(record.checkedAt).toLocaleString()}`,
+            },
+          ]),
+        ),
+      );
+    } catch {
+      // Ignore malformed local health history.
+    }
+  }, []);
+
+  const saveHealth = (id: string, success: boolean, msg: string, latencyMs: number) => {
+    const record: ProviderHealth = {
+      success,
+      msg,
+      latencyMs,
+      checkedAt: new Date().toISOString(),
+    };
+    setHealthRecords((previous) => {
+      const next = { ...previous, [id]: record };
+      try {
+        localStorage.setItem(PROVIDER_HEALTH_KEY, JSON.stringify(next));
+      } catch {
+        // Health status remains visible for this session if storage is unavailable.
+      }
+      return next;
+    });
+    setTestResults((previous) => ({
+      ...previous,
+      [id]: { success, msg: `${msg} · ${latencyMs} ms · checked just now` },
+    }));
+  };
 
   const catalogSources = useMemo(() => {
     const ids = new Set(availableProviders.map((source) => source.id));
@@ -73,6 +138,7 @@ export default function ProvidersPage() {
   }, [catalogSources, installedProviders, activeFilter, searchQuery]);
 
   const handleTestConnection = async (source: ZangetsuSource) => {
+    const startedAt = Date.now();
     setTestingId(source.id);
     setTestResults((prev) => ({
       ...prev,
@@ -93,35 +159,14 @@ export default function ProvidersPage() {
       });
       const data = await res.json();
       if (data.success && Array.isArray(data.result) && data.result.length > 0) {
-        setTestResults((prev) => ({
-          ...prev,
-          [source.id]: {
-            success: true,
-            msg: `Online • Found ${data.result.length} streams`,
-          },
-        }));
+        saveHealth(source.id, true, `Online • Found ${data.result.length} streams`, Date.now() - startedAt);
       } else if (data.success) {
-        setTestResults((prev) => ({
-          ...prev,
-          [source.id]: {
-            success: true,
-            msg: 'Online • Scraper responding',
-          },
-        }));
+        saveHealth(source.id, true, 'Online • Scraper responding', Date.now() - startedAt);
       } else {
-        setTestResults((prev) => ({
-          ...prev,
-          [source.id]: {
-            success: false,
-            msg: data.error || 'Server error',
-          },
-        }));
+        saveHealth(source.id, false, data.error || 'Server error', Date.now() - startedAt);
       }
     } catch (err: any) {
-      setTestResults((prev) => ({
-        ...prev,
-        [source.id]: { success: false, msg: err.message || 'Connection failed' },
-      }));
+      saveHealth(source.id, false, err.message || 'Connection failed', Date.now() - startedAt);
     } finally {
       setTestingId(null);
     }
@@ -315,6 +360,7 @@ export default function ProvidersPage() {
                   const isEnabled = installed?.isEnabled ?? false;
                   const isTesting = testingId === source.id;
                   const testResult = testResults[source.id];
+                  const health = healthRecords[source.id];
 
                   return (
                     <div
@@ -384,6 +430,7 @@ export default function ProvidersPage() {
                           }`}
                         >
                           {testResult.msg}
+                          {health && <span className="extension-health-status">Last result: {health.success ? 'online' : 'offline'}</span>}
                         </div>
                       )}
 

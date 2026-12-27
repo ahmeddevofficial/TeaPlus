@@ -17,6 +17,8 @@ import {
 } from '@/context/ProfileContext';
 import { useLanguage } from '@/context/LanguageContext';
 import { useWatchlist } from '@/context/WatchlistContext';
+import type { PlaybackPosition } from '@/context/WatchlistContext';
+import type { MediaItem } from '@/types/media';
 
 const SETTINGS_TABS = [
   ['profile', 'Profile'],
@@ -38,6 +40,7 @@ export default function AccountSettingsPage() {
     playbackPositions,
     clearWatchlist,
     clearWatchProgress,
+    restoreLibraryData,
   } = useWatchlist();
   const [draft, setDraft] = useState(profile);
   const [notice, setNotice] = useState('');
@@ -99,7 +102,15 @@ export default function AccountSettingsPage() {
     const data = new Blob(
       [
         JSON.stringify(
-          { profile, language: code, library: savedItems, watchProgress, playbackPositions },
+          {
+            version: 1,
+            exportedAt: new Date().toISOString(),
+            profile,
+            language: code,
+            library: savedItems,
+            watchProgress,
+            playbackPositions,
+          },
           null,
           2,
         ),
@@ -112,6 +123,98 @@ export default function AccountSettingsPage() {
     link.download = 'tea-plus-data.json';
     link.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const importData = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > 10 * 1024 * 1024) throw new Error('Backup files must be 10 MB or smaller.');
+      const parsed: unknown = JSON.parse(await file.text());
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('This backup is not a Tea+ data file.');
+      }
+      const backup = parsed as Record<string, unknown>;
+      if (backup.version !== 1) {
+        throw new Error('This backup version is not supported.');
+      }
+      if (!Array.isArray(backup.library)) throw new Error('The backup library is invalid.');
+      const library = backup.library;
+      if (
+        library.some((item) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
+          const record = item as Record<string, unknown>;
+          return (
+            typeof record.id !== 'string' ||
+            typeof record.title !== 'string' ||
+            !['movie', 'tv'].includes(String(record.type)) ||
+            typeof record.year !== 'number' ||
+            typeof record.tmdbId !== 'number' ||
+            typeof record.rating !== 'string' ||
+            typeof record.duration !== 'string' ||
+            typeof record.synopsis !== 'string' ||
+            typeof record.backdropUrl !== 'string' ||
+            typeof record.posterUrl !== 'string' ||
+            !Array.isArray(record.genre) ||
+            !record.genre.every((genre: unknown) => typeof genre === 'string')
+          );
+        })
+      ) {
+        throw new Error('One or more library entries are invalid.');
+      }
+      const language = typeof backup.language === 'string' ? backup.language : code;
+      if (!languages.some((item) => item.code === language)) throw new Error('The backup language is invalid.');
+
+      const cleanProgress: Record<string, number> = {};
+      if (backup.watchProgress && typeof backup.watchProgress === 'object' && !Array.isArray(backup.watchProgress)) {
+        for (const [id, value] of Object.entries(backup.watchProgress)) {
+          if (id.length <= 200 && typeof value === 'number' && Number.isFinite(value)) {
+            cleanProgress[id] = Math.max(0, Math.min(100, value));
+          }
+        }
+      }
+      const cleanPositions: Record<string, PlaybackPosition> = {};
+      if (
+        backup.playbackPositions &&
+        typeof backup.playbackPositions === 'object' &&
+        !Array.isArray(backup.playbackPositions)
+      ) {
+        for (const [id, value] of Object.entries(backup.playbackPositions)) {
+          if (!value || typeof value !== 'object') continue;
+          const position = value as Record<string, unknown>;
+          if (
+            id.length <= 200 &&
+            typeof position.time === 'number' &&
+            Number.isFinite(position.time) &&
+            typeof position.duration === 'number' &&
+            Number.isFinite(position.duration) &&
+            position.duration > 0 &&
+            typeof position.season === 'number' &&
+            Number.isFinite(position.season) &&
+            typeof position.episode === 'number' &&
+            Number.isFinite(position.episode)
+          ) {
+            cleanPositions[id] = position as unknown as PlaybackPosition;
+          }
+        }
+      }
+      const importedProfile =
+        backup.profile && typeof backup.profile === 'object' && !Array.isArray(backup.profile)
+          ? (backup.profile as typeof profile)
+          : profile;
+      if (!window.confirm(`Replace this browser's settings and library with ${library.length} backup titles?`)) {
+        return;
+      }
+      updateProfile(importedProfile);
+      setLanguage(language);
+      restoreLibraryData(library as MediaItem[], cleanProgress, cleanPositions);
+      setNotice('Backup restored on this device.');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not restore that backup.');
+    } finally {
+      input.value = '';
+    }
   };
 
   return (
@@ -364,6 +467,11 @@ export default function AccountSettingsPage() {
                   <button type="button" onClick={exportData}>
                     Export data
                   </button>
+                  <label className="account-data-import">
+                    Import backup
+                    <input type="file" accept="application/json,.json" onChange={importData} />
+                  </label>
+                  <span role="status">{notice}</span>
                   <button
                     type="button"
                     disabled={!Object.keys(watchProgress).length}
