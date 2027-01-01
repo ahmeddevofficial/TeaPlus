@@ -1,115 +1,113 @@
 <div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="public/images/readme-banner.svg">
+    <img alt="Tea+" src="public/images/readme-banner.svg" width="900">
+  </picture>
 
-![Tea+ galaxy banner](public/images/readme-banner.svg)
+  # Tea+
 
-**A cinematic home for discovering movies, TV shows, and anime.**
+  **A cinematic home for discovering and watching movies, TV, and anime.**
 
-[![Next.js](https://img.shields.io/badge/Next.js-16-black?style=flat-square&logo=next.js)](https://nextjs.org/) [![React](https://img.shields.io/badge/React-19-20232a?style=flat-square&logo=react&logoColor=61dafb)](https://react.dev/) [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178c6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/) [![MIT](https://img.shields.io/badge/License-MIT-444?style=flat-square)](LICENSE)
+  [![Next.js](https://img.shields.io/badge/Next.js-16-000000?style=for-the-badge&logo=nextdotjs&logoColor=white)](https://nextjs.org/)
+  [![React](https://img.shields.io/badge/React-19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)](https://react.dev/)
+  [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+  [![License](https://img.shields.io/badge/License-MIT-8B5CF6?style=for-the-badge)](LICENSE)
 
-[Features](#features) · [Getting started](#getting-started) · [Playback](#playback-and-ffmpeg) · [Project layout](#project-layout)
-
+  [Features](#-features) · [Quick start](#-quick-start) · [Configuration](#-configuration) · [Commands](#-commands)
 </div>
 
----
+> **Tea+** is a polished Next.js media experience built for discovery, local playback, and a personalized watching library.
 
-Tea+ is a Next.js media discovery and playback interface with a dark, cinematic design. Browse titles, search the catalog, manage a local library, and resume watching from your saved position.
+## ✨ Features
 
-## Features
+| Discover | Watch | Manage |
+| --- | --- | --- |
+| Movies, TV series, anime, and genre browsing | Direct and HLS playback with source switching | Local watchlist and viewing progress |
+| Live TMDB catalog search and rich title details | Episode navigation and resumable playback | Browser-based profiles and preferences |
+| Cinematic home rows and responsive layouts | FFmpeg transcoding for browser-compatible formats | Local media library and subscription previews |
 
-- **Discover** — Browse movies, TV series, anime, and genres with title details and search.
-- **Watch** — Play supported direct and HLS sources, switch available sources, and navigate TV episodes.
-- **Library** — Save titles and track viewing progress on this device.
-- **Extensions** — Manage installed sources, add repositories, and check provider availability.
-- **Profile and settings** — Customize your local profile, playback defaults, motion preferences, language, and library view.
-- **Help and passes** — Browse support topics and compare locally saved subscription previews.
-
-## Getting started
+## 🚀 Quick start
 
 ### Requirements
 
-- Node.js 22.13 or newer (provider isolation uses Node's permission model)
+- Node.js **22.13+**
 - npm
-- FFmpeg and FFprobe for browser transcoding and duration detection
+- FFmpeg and FFprobe for transcoding
 
-### Install
+### Install and run
 
 ```bash
-git clone https://github.com/Dattebayoolo/TeaPlus.git
+git clone https://github.com/ahmeddevofficial/TeaPlus.git
 cd TeaPlus
 npm ci
-```
-
-### Configure
-
-Copy `.env.example` to `.env.local` and set the values you need.
-
-```env
-# Optional TMDB API v3 key for live catalog data
-TMDB_API_KEY=your_tmdb_api_key
-
-# Optional absolute path to the FFmpeg executable
-# FFMPEG_PATH=C:/ffmpeg/bin/ffmpeg.exe
-
-# Optional: enable the local media page with a folder and a random 32+ character token
-# MEDIA_STORAGE_DIR=D:/Videos
-# MEDIA_ACCESS_TOKEN=replace-with-a-long-random-secret
-
-# Set a random 32+ character secret in production for encrypted provider stream headers
-# TEA_PROXY_SESSION_SECRET=replace-with-another-long-random-secret
-
-# Optional semicolon-separated GitHub repos permitted to run custom providers
-# TEA_TRUSTED_PROVIDER_REPOS=https://github.com/owner/provider-repo
-```
-
-Without a TMDB key, Tea+ uses its bundled fallback catalog. Get a key from [TMDB](https://www.themoviedb.org/settings/api) if you want live metadata. Keep keys in your local environment file.
-
-TMDB requests go through the same-origin server API, so the key is never sent to the browser. Local media is optional: set both `MEDIA_STORAGE_DIR` and `MEDIA_ACCESS_TOKEN`, restart the server, and open **Library → Local media**. The media page supports MP4, MKV, MOV, AVI, MPEG, and WebM files. The token is used to unlock a short lived browser session; it is not stored in browser local storage.
-
-Provider scripts run in a child process with filesystem and network permissions restricted. The built-in provider repository is trusted by default. Custom repositories must be listed in `TEA_TRUSTED_PROVIDER_REPOS` before their code can execute. In production, set `TEA_PROXY_SESSION_SECRET` so provider-specific stream headers can be carried in encrypted, expiring tokens.
-
-### Run
-
-```bash
+cp .env.example .env.local
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000). Restart the development server after changing environment variables.
+Open [http://localhost:3000](http://localhost:3000).
 
-## Playback and FFmpeg
+## 🔧 Configuration
 
-Tea+ can convert supported sources to fragmented MP4 with H.264 video and AAC audio for browser playback. Install FFmpeg with `libx264` and AAC support, and make sure `ffmpeg` and `ffprobe` are on your PATH. Alternatively, set `FFMPEG_PATH` to the FFmpeg executable with FFprobe in the same directory.
+Copy `.env.example` to `.env.local`, then configure only the features you need.
 
-Transcoding uses server CPU. Seeking starts a new conversion at the requested position when duration is available. HDR output is converted to 8-bit without HDR tone mapping. Use only sources you are authorized to access.
+```dotenv
+# Live catalog metadata
+TMDB_API_KEY=your_tmdb_api_key
 
-Profile, library, preferences, and pass selections are stored in the browser. Subscription passes are free previews and do not process payments.
+# Optional local media folder
+MEDIA_STORAGE_DIR=/absolute/path/to/videos
+MEDIA_ACCESS_TOKEN=replace-with-a-long-random-secret
 
-## Commands
+# Production proxy session signing
+TEA_PROXY_SESSION_SECRET=replace-with-another-long-random-secret
 
-| Command                | Purpose                      |
-| ---------------------- | ---------------------------- |
-| `npm run dev`          | Start the development server |
-| `npm run build`        | Create a production build    |
-| `npm run start`        | Serve the production build   |
-| `npm run type-check`   | Check TypeScript types       |
-| `npm run lint`         | Run ESLint                   |
-| `npm run format:check` | Check formatting             |
-| `npm test`             | Run provider runtime regression tests |
+# Optional trusted custom provider repositories
+TEA_TRUSTED_PROVIDER_REPOS=https://github.com/owner/provider-repo
 
-## Project layout
+# Optional FFmpeg executable
+# FFMPEG_PATH=/absolute/path/to/ffmpeg
+```
+
+Without a TMDB key, Tea+ uses the bundled fallback catalog. Keep credentials in `.env.local`; server routes proxy TMDB requests so the API key is never exposed to the browser.
+
+## 🎬 Playback and media
+
+Tea+ can convert supported sources to fragmented MP4 using H.264 video and AAC audio. FFmpeg and FFprobe must be available on `PATH`, or `FFMPEG_PATH` must point to the executable.
+
+- Transcoding is CPU-intensive and starts a seek at the requested position.
+- HDR output is converted to 8-bit.
+- Local media supports MP4, MKV, MOV, AVI, MPEG, and WebM.
+- Provider scripts use restricted child-process permissions.
+- Custom provider repositories require explicit trust configuration.
+
+Use only media and sources you are authorized to access.
+
+## 🧰 Commands
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Start the development server |
+| `npm run build` | Create an optimized production build |
+| `npm run start` | Serve the production build |
+| `npm run type-check` | Check TypeScript types |
+| `npm run lint` | Run ESLint |
+| `npm run format:check` | Check Prettier formatting |
+
+## 🗂️ Project structure
 
 ```text
 src/
   app/          Pages and API routes
   components/   Shared UI and landing sections
-  context/      Local profile, library, language, and extension state
-  services/     Catalog and playback source services
+  context/      Profiles, library, language, and provider state
+  services/     Catalog, provider, and playback services
   styles/       Page styles and design tokens
   types/        Shared TypeScript types
 public/         Static artwork and assets
 ```
 
-## License and attribution
+## ⚖️ License
 
-Tea+ is released under the [MIT License](LICENSE).
+Tea+ is available under the [MIT License](LICENSE).
 
 This product uses the TMDB API but is not endorsed or certified by TMDB.
